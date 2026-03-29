@@ -1,0 +1,5 @@
+{
+  "name": "Student Chat Platform",
+  "description": "A real-time communication platform for students featuring private and group chats.",
+  "requestFramePermissions": []
+}
