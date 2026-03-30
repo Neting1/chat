@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { useChatStore } from '../store/useChatStore';
 import { Mail, Lock, User as UserIcon, Loader2 } from 'lucide-react';
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, updateProfile } from 'firebase/auth';
+import { auth } from '../firebase';
 
 export default function Auth() {
   const [isLogin, setIsLogin] = useState(true);
@@ -18,29 +20,42 @@ export default function Auth() {
     setLoading(true);
 
     try {
-      const endpoint = isLogin ? '/api/auth/login' : '/api/auth/register';
-      const body = isLogin ? { email, password } : { username, email, password };
+      let userCredential;
+      if (isLogin) {
+        userCredential = await signInWithEmailAndPassword(auth, email, password);
+      } else {
+        userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        await updateProfile(userCredential.user, { displayName: username });
+      }
 
-      const res = await fetch(endpoint, {
+      const token = await userCredential.user.getIdToken();
+
+      // Sync user with SQLite backend
+      const res = await fetch('/api/auth/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ username: isLogin ? undefined : username }),
       });
 
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error || 'Authentication failed');
+        throw new Error(data.error || 'Failed to sync user data');
       }
 
-      if (isLogin) {
-        login(data.user, data.token);
-      } else {
-        setIsLogin(true);
-        setError('Registration successful! Please login.');
-      }
+      // Use the Firebase token for socket/API authentication
+      login(data.user, token);
     } catch (err: any) {
-      setError(err.message);
+      console.error('Auth error:', err);
+      // Make Firebase error messages more user-friendly
+      let errorMessage = err.message;
+      if (err.code === 'auth/email-already-in-use') errorMessage = 'Email is already registered.';
+      if (err.code === 'auth/invalid-credential') errorMessage = 'Invalid email or password.';
+      if (err.code === 'auth/weak-password') errorMessage = 'Password should be at least 6 characters.';
+      setError(errorMessage);
     } finally {
       setLoading(false);
     }

@@ -4,12 +4,14 @@ import { createServer } from 'http';
 import { Server } from 'socket.io';
 import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import cors from 'cors';
 import path from 'path';
+import * as admin from 'firebase-admin';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-key-change-in-production';
+// Initialize Firebase Admin for token verification
+admin.initializeApp({
+  projectId: 'chat-3578d'
+});
 
 async function startServer() {
   const app = express();
@@ -28,21 +30,26 @@ async function startServer() {
     driver: sqlite3.Database
   });
 
+  // Drop existing tables to update schema for Firebase UID (TEXT)
   await db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+    DROP TABLE IF EXISTS group_members;
+    DROP TABLE IF EXISTS groups;
+    DROP TABLE IF EXISTS messages;
+    DROP TABLE IF EXISTS users;
+
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
       username TEXT UNIQUE NOT NULL,
       email TEXT UNIQUE NOT NULL,
-      password TEXT NOT NULL,
       role TEXT DEFAULT 'student',
       status TEXT DEFAULT 'offline',
       last_seen DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE TABLE IF NOT EXISTS messages (
+    CREATE TABLE messages (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      sender_id INTEGER NOT NULL,
-      receiver_id INTEGER,
+      sender_id TEXT NOT NULL,
+      receiver_id TEXT,
       group_id INTEGER,
       content TEXT NOT NULL,
       status TEXT DEFAULT 'sent',
@@ -51,18 +58,18 @@ async function startServer() {
       FOREIGN KEY(receiver_id) REFERENCES users(id)
     );
 
-    CREATE TABLE IF NOT EXISTS groups (
+    CREATE TABLE groups (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
       description TEXT,
-      created_by INTEGER,
+      created_by TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY(created_by) REFERENCES users(id)
     );
 
-    CREATE TABLE IF NOT EXISTS group_members (
+    CREATE TABLE group_members (
       group_id INTEGER,
-      user_id INTEGER,
+      user_id TEXT,
       joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       PRIMARY KEY (group_id, user_id),
       FOREIGN KEY(group_id) REFERENCES groups(id),
@@ -70,61 +77,53 @@ async function startServer() {
     );
   `);
 
-  // Middleware to verify JWT
-  const authenticateToken = (req: any, res: any, next: any) => {
+  // Middleware to verify Firebase ID Token
+  const authenticateToken = async (req: any, res: any, next: any) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
-    if (token == null) return res.sendStatus(401);
+    if (!token) return res.sendStatus(401);
 
-    jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
-      if (err) return res.sendStatus(403);
-      req.user = user;
+    try {
+      const decodedToken = await admin.auth().verifyIdToken(token);
+      req.user = decodedToken;
       next();
-    });
+    } catch (error) {
+      console.error('Error verifying token:', error);
+      res.sendStatus(403);
+    }
   };
 
   // Auth Routes
-  app.post('/api/auth/register', async (req, res) => {
+  app.post('/api/auth/sync', authenticateToken, async (req: any, res) => {
     try {
-      const { username, email, password } = req.body;
-      const hashedPassword = await bcrypt.hash(password, 10);
-      const result = await db.run(
-        'INSERT INTO users (username, email, password) VALUES (?, ?, ?)',
-        [username, email, hashedPassword]
-      );
-      res.status(201).json({ id: result.lastID, username, email });
-    } catch (error: any) {
-      if (error.message.includes('UNIQUE constraint failed')) {
-        res.status(400).json({ error: 'Username or email already exists' });
+      const { uid, email, name } = req.user;
+      const username = req.body.username || name || email.split('@')[0];
+      
+      // Check if user exists
+      let user = await db.get('SELECT * FROM users WHERE id = ?', [uid]);
+      
+      if (!user) {
+        // Create user
+        await db.run(
+          'INSERT INTO users (id, username, email, status) VALUES (?, ?, ?, "online")',
+          [uid, username, email]
+        );
+        user = await db.get('SELECT * FROM users WHERE id = ?', [uid]);
       } else {
-        res.status(500).json({ error: 'Internal server error' });
+        // Update status
+        await db.run('UPDATE users SET status = "online", last_seen = CURRENT_TIMESTAMP WHERE id = ?', [uid]);
       }
-    }
-  });
-
-  app.post('/api/auth/login', async (req, res) => {
-    try {
-      const { email, password } = req.body;
-      const user = await db.get('SELECT * FROM users WHERE email = ?', [email]);
       
-      if (!user) return res.status(400).json({ error: 'User not found' });
-      
-      const validPassword = await bcrypt.compare(password, user.password);
-      if (!validPassword) return res.status(400).json({ error: 'Invalid password' });
-
-      const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '24h' });
-      
-      await db.run('UPDATE users SET status = "online", last_seen = CURRENT_TIMESTAMP WHERE id = ?', [user.id]);
-      
-      res.json({ token, user: { id: user.id, username: user.username, email: user.email, role: user.role } });
+      res.json({ user });
     } catch (error) {
+      console.error('Sync error:', error);
       res.status(500).json({ error: 'Internal server error' });
     }
   });
 
   app.get('/api/auth/me', authenticateToken, async (req: any, res) => {
     try {
-      const user = await db.get('SELECT id, username, email, role, status, last_seen FROM users WHERE id = ?', [req.user.id]);
+      const user = await db.get('SELECT id, username, email, role, status, last_seen FROM users WHERE id = ?', [req.user.uid]);
       if (!user) return res.status(404).json({ error: 'User not found' });
       res.json({ user });
     } catch (error) {
@@ -134,7 +133,7 @@ async function startServer() {
 
   // API Routes
   app.get('/api/users', authenticateToken, async (req: any, res) => {
-    const users = await db.all('SELECT id, username, email, role, status, last_seen FROM users WHERE id != ?', [req.user.id]);
+    const users = await db.all('SELECT id, username, email, role, status, last_seen FROM users WHERE id != ?', [req.user.uid]);
     res.json(users);
   });
 
@@ -144,27 +143,29 @@ async function startServer() {
        WHERE (sender_id = ? AND receiver_id = ?) 
           OR (sender_id = ? AND receiver_id = ?) 
        ORDER BY created_at ASC`,
-      [req.user.id, req.params.userId, req.params.userId, req.user.id]
+      [req.user.uid, req.params.userId, req.params.userId, req.user.uid]
     );
     res.json(messages);
   });
 
   // Socket.io for Real-time Chat
-  io.use((socket, next) => {
+  io.use(async (socket, next) => {
     const token = socket.handshake.auth.token;
     if (!token) return next(new Error('Authentication error'));
     
-    jwt.verify(token, JWT_SECRET, (err: any, decoded: any) => {
-      if (err) return next(new Error('Authentication error'));
-      socket.data.user = decoded;
+    try {
+      const decodedToken = await admin.auth().verifyIdToken(token);
+      socket.data.user = decodedToken;
       next();
-    });
+    } catch (error) {
+      next(new Error('Authentication error'));
+    }
   });
 
   const userSockets = new Map();
 
   io.on('connection', async (socket) => {
-    const userId = socket.data.user.id;
+    const userId = socket.data.user.uid;
     userSockets.set(userId, socket.id);
     
     await db.run('UPDATE users SET status = "online" WHERE id = ?', [userId]);

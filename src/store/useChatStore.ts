@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import { io, Socket } from 'socket.io-client';
+import { signOut } from 'firebase/auth';
+import { auth } from '../firebase';
 
 interface User {
-  id: number;
+  id: string;
   username: string;
   email: string;
   role: string;
@@ -12,8 +14,8 @@ interface User {
 
 interface Message {
   id: number;
-  sender_id: number;
-  receiver_id: number;
+  sender_id: string;
+  receiver_id: string;
   group_id: number | null;
   content: string;
   status: 'sent' | 'delivered' | 'read';
@@ -27,7 +29,7 @@ interface ChatStore {
   messages: Message[];
   activeChat: User | null;
   socket: Socket | null;
-  isTyping: Record<number, boolean>;
+  isTyping: Record<string, boolean>;
   
   login: (user: User, token: string) => void;
   logout: () => void;
@@ -38,7 +40,7 @@ interface ChatStore {
   connectSocket: () => void;
   disconnectSocket: () => void;
   sendMessage: (content: string) => void;
-  setTyping: (userId: number, typing: boolean) => void;
+  setTyping: (userId: string, typing: boolean) => void;
 }
 
 export const useChatStore = create<ChatStore>((set, get) => ({
@@ -56,7 +58,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     get().connectSocket();
   },
 
-  logout: () => {
+  logout: async () => {
+    try {
+      await signOut(auth);
+    } catch (error) {
+      console.error('Error signing out:', error);
+    }
     localStorage.removeItem('chat_token');
     get().disconnectSocket();
     set({ user: null, token: null, users: [], messages: [], activeChat: null });
